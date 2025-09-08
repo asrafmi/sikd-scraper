@@ -207,19 +207,20 @@ def fetch_from_csv_fallback(session: requests.Session, prov: str, pemda: str, ta
 # ===============================
 # DB
 # ===============================
-def insert_to_db(rows, id_provinsi: str, id_daerah: str, tahun: int, bulan: int):
+def insert_to_db(rows, id_provinsi: str, id_daerah: str, nama_daerah: str, tahun: int, bulan: int):
     conn = psycopg2.connect(**DB_CONFIG)
     cur = conn.cursor()
     sql = """
         INSERT INTO public.data_sikd
-        (nama_akun, id_provinsi, id_daerah, kode_akun, nilai_anggaran, nilai_realisasi, tahun, bulan)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+        (nama_akun, id_provinsi, id_daerah, nama_daerah, kode_akun, nilai_anggaran, nilai_realisasi, tahun, bulan)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
     """
     for row in rows:
         cur.execute(sql, (
             row["nama_akun"],
             int(id_provinsi),
             int(id_daerah),
+            nama_daerah,  # <<< tambahan
             row["kode_akun"],
             row["nilai_anggaran"],
             row["nilai_realisasi"],
@@ -229,6 +230,7 @@ def insert_to_db(rows, id_provinsi: str, id_daerah: str, tahun: int, bulan: int)
     conn.commit()
     cur.close()
     conn.close()
+
 
 # ===============================
 # MAIN
@@ -254,7 +256,7 @@ def main():
         if not rows:
             print("  ❌ Tidak ada baris ditemukan (skip).")
         else:
-            insert_to_db(rows, PROVINSI, id_daerah, TAHUN, BULAN)
+            insert_to_db(rows, PROVINSI, id_daerah, nama_daerah, TAHUN, BULAN)
             print(f"  ✓ {len(rows)} baris masuk DB untuk {nama_daerah} (sumber: {source})")
 
         # jeda kecil antar-pemda untuk jaga-jaga rate-limit
