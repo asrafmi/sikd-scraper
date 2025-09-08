@@ -10,6 +10,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
 import psycopg2
+import sys
 
 # ===============================
 # KONFIGURASI
@@ -105,6 +106,45 @@ def detect_level(tr, td_label) -> str:
             return "lvl2"
 
     return "detail"
+
+def get_targets_from_m_daerah(conn, tahun: int):
+    """
+    Ambil semua baris target dari m_daerah untuk tahun tertentu.
+    Kembalikan list dict: {id_daerah, kode_prop, kode_kab, nama_daerah}
+    """
+    sql = """
+        SELECT id_daerah, kode_prop, kode_kab, nama_daerah
+        FROM public.m_daerah
+        WHERE tahun = %s
+          AND kode_prop IS NOT NULL
+          AND kode_kab IS NOT NULL
+          AND COALESCE(is_deleted,0) = 0
+        ORDER BY kode_prop, kode_kab
+    """
+    cur = conn.cursor()
+    cur.execute(sql, (tahun,))
+    rows = cur.fetchall()
+    cur.close()
+
+    targets = []
+    for (id_daerah, kode_prop, kode_kab, nama_daerah) in rows:
+        # bpchar(2) -> strip spasi & pastikan 2 digit
+        prov = str(kode_prop).strip().zfill(2)
+        kab  = str(kode_kab).strip().zfill(2)
+        targets.append({
+            "id_daerah": int(id_daerah),
+            "kode_prop": prov,          # untuk parameter DJPK (string '01'..'38')
+            "kode_kab": kab,            # untuk parameter DJPK (string '00'..)
+            "nama_daerah": nama_daerah,
+        })
+    return targets
+
+def print_progress(done: int, total: int, total_rows_inserted: int):
+    pct = (done / total * 100) if total else 0
+    msg = f"[{done}/{total}] {pct:6.2f}%  |  total rows inserted: {total_rows_inserted}"
+    # tulis di baris yang sama
+    sys.stdout.write("\r" + msg)
+    sys.stdout.flush()
 
 # ===============================
 # SCRAPING
@@ -207,8 +247,14 @@ def fetch_from_csv_fallback(session: requests.Session, prov: str, pemda: str, ta
 # ===============================
 # DB
 # ===============================
-def insert_to_db(rows, id_provinsi: str, id_daerah: str, nama_daerah: str, tahun: int, bulan: int):
-    conn = psycopg2.connect(**DB_CONFIG)
+def insert_to_db(conn, rows, daerah_map, tahun, bulan):
+    """
+    daerah_map: {id_daerah, kode_prop (str '04'), kode_kab, nama_daerah}
+    Simpan:
+      id_provinsi = int(kode_prop)
+      id_daerah   = int(id_daerah dari m_daerah)
+      nama_daerah = nama_daerah dari m_daerah
+    """
     cur = conn.cursor()
     sql = """
         INSERT INTO public.data_sikd
@@ -218,9 +264,9 @@ def insert_to_db(rows, id_provinsi: str, id_daerah: str, nama_daerah: str, tahun
     for row in rows:
         cur.execute(sql, (
             row["nama_akun"],
-            int(id_provinsi),
-            int(id_daerah),
-            nama_daerah,  # <<< tambahan
+            int(daerah_map["kode_prop"]),   # <- dari m_daerah (int di DB)
+            int(daerah_map["id_daerah"]),   # <- dari m_daerah
+            daerah_map["nama_daerah"],
             row["kode_akun"],
             row["nilai_anggaran"],
             row["nilai_realisasi"],
@@ -229,7 +275,6 @@ def insert_to_db(rows, id_provinsi: str, id_daerah: str, nama_daerah: str, tahun
         ))
     conn.commit()
     cur.close()
-    conn.close()
 
 
 # ===============================
@@ -237,30 +282,52 @@ def insert_to_db(rows, id_provinsi: str, id_daerah: str, nama_daerah: str, tahun
 # ===============================
 def main():
     session = make_session()
+    conn = psycopg2.connect(**DB_CONFIG)
 
-    pemda_map = get_pemda_list(session, PROVINSI, TAHUN)
-    print(f"Daftar pemda Riau ({len(pemda_map)}):", pemda_map)
+    targets = get_targets_from_m_daerah(conn, TAHUN)
+    total_targets = len(targets)
+    print(f"Total target dari m_daerah (tahun {TAHUN}): {total_targets}")
 
-    for id_daerah, nama_daerah in pemda_map.items():
-        print(f"\nScraping {nama_daerah} ({id_daerah}) ...")
+    processed = 0
+    total_rows_inserted = 0
 
-        html = fetch_apbd_html(session, PROVINSI, id_daerah, TAHUN, BULAN)
+    # cetak progress awal
+    print_progress(processed, total_targets, total_rows_inserted)
+
+    for t in targets:
+        prov_str = t["kode_prop"]   # '01'..'38'
+        pemda_str = t["kode_kab"]   # '00'..'xx'
+
+        # info singkat per target (di atas progress bar)
+        sys.stdout.write("\n")  # pindah baris dari progress
+        print(f"→ Scraping {t['nama_daerah']} (prov={prov_str}, pemda={pemda_str}) ...")
+
+        html = fetch_apbd_html(session, prov_str, pemda_str, TAHUN, BULAN)
         if html is not None:
             rows = parse_apbd_from_html(html)
             source = "HTML"
         else:
-            print("  ⚠️ HTML gagal setelah beberapa percobaan, coba fallback CSV…")
-            rows = fetch_from_csv_fallback(session, PROVINSI, id_daerah, TAHUN, BULAN)
+            print("  ⚠️ HTML gagal, fallback CSV…")
+            rows = fetch_from_csv_fallback(session, prov_str, pemda_str, TAHUN, BULAN)
             source = "CSV"
 
-        if not rows:
-            print("  ❌ Tidak ada baris ditemukan (skip).")
+        if rows:
+            insert_to_db(conn, rows, t, TAHUN, BULAN)
+            total_rows_inserted += len(rows)
+            print(f"  ✓ {len(rows)} baris masuk DB untuk {t['nama_daerah']} (sumber: {source})")
         else:
-            insert_to_db(rows, PROVINSI, id_daerah, nama_daerah, TAHUN, BULAN)
-            print(f"  ✓ {len(rows)} baris masuk DB untuk {nama_daerah} (sumber: {source})")
+            print("  ❌ Tidak ada data")
 
-        # jeda kecil antar-pemda untuk jaga-jaga rate-limit
+        processed += 1
+        print_progress(processed, total_targets, total_rows_inserted)
+
         time.sleep(SLEEP_BETWEEN_PEMDA)
+
+    conn.close()
+    # setelah selesai, pindahkan kursor ke baris baru agar prompt rapi
+    sys.stdout.write("\nSelesai.\n")
+
+
 
 if __name__ == "__main__":
     main()
